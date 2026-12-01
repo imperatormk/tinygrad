@@ -3,7 +3,7 @@ from unittest.mock import patch
 from tinygrad import Device, Tensor, TinyJit, Variable, dtypes, GlobalCounters
 from tinygrad.device import Buffer
 from tinygrad.dtype import AddrSpace
-from tinygrad.helpers import Context
+from tinygrad.helpers import Context, DEV
 from tinygrad.uop.ops import Ops, UOp, uopfunc, KernelInfo
 from tinygrad.engine.realize import link_linear, run_linear, hcq_link
 from tinygrad.codegen.compile import compile_linear, lower_and_compile, compile_cache
@@ -71,7 +71,7 @@ class TestHCQ2Schedule(unittest.TestCase):
         self.assertEqual((copies[0].src[2].device, *(c.src[1].device for c in copies)), path)
 
   @unittest.skipIf(Device.DEFAULT == "METAL", "unified memory: METAL copies on the host and maps nothing")
-  @unittest.skipIf(Device.DEFAULT == "QCOM", "QCOMAllocator has no _map")
+  @unittest.skipIf(Device.DEFAULT == "QCOM" and DEV.interface.startswith("MOCK"), "QCOM map flushes the dcache with arm asm")
   def test_map_cpu_buffer_preserves_contents(self):
     src = Buffer("CPU", 16, preallocate=True)
     data = bytes(range(16))
