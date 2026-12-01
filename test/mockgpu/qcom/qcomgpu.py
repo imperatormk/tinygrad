@@ -1,4 +1,5 @@
-import array, time
+import time
+import numpy as np
 from tinygrad.helpers import to_mv
 from tinygrad.runtime.autogen import mesa
 from test.mockgpu.qcom import emu
@@ -9,7 +10,7 @@ def u64(lo:int, hi:int) -> int: return lo | (hi << 32)
 class QCOMGPU:
   def __init__(self):
     self.regs:dict[int, int] = {}
-    self.consts, self.shader = array.array("I", bytes(4 * emu.NCONSTS)), b""
+    self.consts, self.shader = np.zeros(emu.NCONSTS, np.uint32), b""
     self.error:Exception|None = None
     self.pending:list[list[int]] = []
 
@@ -54,7 +55,7 @@ class QCOMGPU:
   def _load_state(self, d:list[int]):
     typ, block, num, off = [field(d[0], f"CP_LOAD_STATE6_0_{f}") for f in ("STATE_TYPE", "STATE_BLOCK", "NUM_UNIT", "DST_OFF")]
     addr = u64(d[1], d[2])
-    if (typ, block) == (mesa.ST_CONSTANTS, mesa.SB6_CS_SHADER): self.consts[off*4:(off+num)*4] = array.array("I", to_mv(addr, num * 16).cast("I"))
+    if (typ, block) == (mesa.ST_CONSTANTS, mesa.SB6_CS_SHADER): self.consts[off*4:(off+num)*4] = np.frombuffer(to_mv(addr, num * 16), np.uint32)
     elif (typ, block) == (mesa.ST_SHADER, mesa.SB6_CS_SHADER): self.shader = bytes(to_mv(addr, num * 128))
 
   def _reg64(self, r:int) -> int: return u64(self.regs[r], self.regs[r + 1])

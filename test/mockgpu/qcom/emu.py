@@ -1,4 +1,5 @@
 import array, functools, hashlib, itertools, math, pathlib, struct
+import numpy as np
 from dataclasses import dataclass
 from typing import Callable
 from tinygrad.helpers import Context, getbits, diskcache_get, diskcache_put
@@ -275,7 +276,7 @@ def encode_inst(i:Inst, pred_targets:dict[int, int]) -> tuple[int, ...]:
   return _rec(K_TEX, TEX_STIB, i.ssbo, i.ncomp, i.type << 4, 0, 0, 0, i.coord, i.val)
 
 @functools.cache
-def decode(image:bytes) -> array.array:
+def decode(image:bytes) -> np.ndarray:
   prog = [decode_inst(pc, word) for pc, word in enumerate(memoryview(image).cast("Q").tolist())]
   preds = [i for i in prog if isinstance(i, Cat0) and i.op in (mesa.OPC_PREDT, mesa.OPC_PREDF, mesa.OPC_PREDE)]
   # predt/predf jump to the prede that ends their block, or past the predf in a predt, predf, prede block
@@ -285,7 +286,7 @@ def decode(image:bytes) -> array.array:
     if i.op == mesa.OPC_PREDE or nxt is None: continue
     if nxt.op == mesa.OPC_PREDE: pred_targets[i.pc] = nxt.pc
     elif nxt.op != i.op and after is not None and after.op == mesa.OPC_PREDE: pred_targets[i.pc] = nxt.pc + 1
-  return array.array("I", [x for i in prog for x in encode_inst(i, pred_targets)])
+  return np.array([x for i in prog for x in encode_inst(i, pred_targets)], np.uint32)
 
 @dataclass(frozen=True)
 class Image: addr:int; width:int; height:int; pitch:int; f16:bool # noqa: E702
@@ -739,18 +740,18 @@ def vm_kernel() -> Callable[..., float|None]:
     diskcache_put("qcom_a630_vm", key, vm:=_build_vm())
   return Device["CPU"].runtime(vm, links={})
 
-def _pack_images(imgs:list[Image]) -> array.array:
-  return array.array("Q", [v for i in imgs for v in (i.addr, i.width, i.height, i.pitch // (2 if i.f16 else 4), int(i.f16))] or [0] * IMG_META)
+def _pack_images(imgs:list[Image]) -> np.ndarray:
+  return np.array([v for i in imgs for v in (i.addr, i.width, i.height, i.pitch // (2 if i.f16 else 4), int(i.f16))] or [0] * IMG_META, np.uint64)
 
 def run(d:Dispatch):
   n_local, n_groups = math.prod(d.local_size), math.prod(d.groups)
   assert n_local <= MAX_LOCAL, f"local size {n_local} exceeds {MAX_LOCAL}"
-  r_buf, h_buf = array.array("I", [REG_INIT]) * (NROWS * n_local), array.array("H", [REG_INIT & 0xFFFF]) * (NROWS * n_local)
-  lmem, pvt = array.array("B", bytes(max(d.lmem_size, 1))), array.array("B", bytes(max(d.pvt_size * n_local, 1)))
-  err = array.array("i", [0, 0])
-  params = array.array("i", [n_local, n_groups, d.local_size[0], d.local_size[1], d.groups[0], d.groups[1],
-                             d.localid_reg, d.wgid_reg, d.lmem_size, d.pvt_size, len(d.textures), len(d.ibos), int(d.demote), d.entry])
+  r_buf, h_buf = np.full(NROWS * n_local, REG_INIT, np.uint32), np.full(NROWS * n_local, REG_INIT & 0xFFFF, np.uint16)
+  lmem, pvt = np.zeros(max(d.lmem_size, 1), np.uint8), np.zeros(max(d.pvt_size * n_local, 1), np.uint8)
+  err = np.zeros(2, np.int32)
+  params = np.array([n_local, n_groups, d.local_size[0], d.local_size[1], d.groups[0], d.groups[1],
+                     d.localid_reg, d.wgid_reg, d.lmem_size, d.pvt_size, len(d.textures), len(d.ibos), int(d.demote), d.entry], np.int32)
   bufs = [decode(d.image), d.consts, None, r_buf, h_buf, lmem, pvt, _pack_images(d.textures), _pack_images(d.ibos), err, params, None, None]
-  vm_kernel()(*[0 if b is None else b.buffer_info()[0] for b in bufs])
-  code, epc = err
+  vm_kernel()(*[0 if b is None else b.ctypes.data for b in bufs])
+  code, epc = int(err[0]), int(err[1])
   if code: raise RuntimeError(f"pc {epc}: {ERRS[code]}")
