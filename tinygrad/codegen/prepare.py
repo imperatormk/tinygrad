@@ -1,6 +1,6 @@
 from dataclasses import replace
 from tinygrad.dtype import AddrSpace, dtypes, to_dtype
-from tinygrad.uop.ops import PatternMatcher, UPat, Ops, UOp, GroupOp, graph_rewrite, MapCtx, rewrite_group, identity_element, resolve_returned_after
+from tinygrad.uop.ops import PatternMatcher, UPat, Ops, UOp, GroupOp, graph_rewrite, rewrite_group, identity_element, resolve_returned_after
 from tinygrad.uop.movement import mop_cleanup
 from tinygrad.uop.symbolic import symbolic
 from tinygrad.helpers import prod, getenv, all_int, DEBUG, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, argsort, dedup
@@ -16,8 +16,7 @@ def forward_call_outputs(sink:UOp) -> UOp:
     if st.op is not Ops.STORE or (item is not st and item.src[0] is not st.src[0]):
       items.append(item)
       continue
-    target, src = st.src
-    while src.op is Ops.AFTER: src = src.src[0]
+    target, src = st.src[0], st.src[1].without_after
     base = src.storage_base
     if item is not st and base.op is not Ops.ALLOC:
       items.append(item)
@@ -78,7 +77,7 @@ def _mop_index(r:UOp, idx:UOp):
   dropped = dedup(c for i in idxs for c in _valid(i).split_uop(Ops.AND) if c not in kept)
   if (ret := r.src[0].index(*new_idxs, arg=idx.arg)).shape != idx.shape and partial: return None
   # the gates the movement op dropped from the indexes still gate the value
-  return dropped[0].uprod(*dropped[1:]).where(ret, ret.dtype.const(0)) if dropped else ret
+  return UOp.uprod(*dropped).where(ret, ret.dtype.const(0)) if dropped else ret
 
 pm_mops = PatternMatcher([
   # handle movement ops on INDEX
@@ -94,7 +93,6 @@ pm_mops = PatternMatcher([
   # a value keeps AFTER outside INDEX
   (UPat(Ops.INDEX, src=(UPat(Ops.AFTER, name="a"),), allow_any_len=True, name="x"),
    lambda a,x: a.src[0].index(*x.src[1:]).after(*a.src[1:]) if a.addrspace is AddrSpace.ALU else None),
-  (UPat(GroupOp.Movement, name="r").end(name="a", allow_any_len=True), lambda r,a: a.replace(src=(r.src[0],)+a.src[1:])),
 ])
 
 # *****************
@@ -157,9 +155,9 @@ def expand_bitcast(bc:UOp) -> UOp|None:
   if ns > os:
     tmp = tmp.reshape(x.shape[:-1] + (x.shape[-1]//(rate := ns//os), rate))
     parts = [tmp.shrink((None,)*(len(tmp.shape)-1) + ((i, i+1),)).cast(new_uint)<<8*i*os for i in range(rate)]
-    return parts[0].usum(*parts[1:]).squeeze(-1).bitcast(bc.dtype)
+    return UOp.usum(*parts).squeeze(-1).bitcast(bc.dtype)
   parts = [tmp>>8*i*ns for i in range(os//ns)]
-  return parts[0].stack(*parts[1:], dim=-1).flatten(-2).cast(new_uint).bitcast(bc.dtype)
+  return UOp.stack(*parts, dim=-1).flatten(-2).cast(new_uint).bitcast(bc.dtype)
 
 def copy_to_anon_store(x:UOp, copy:UOp):
   # copies are always cross device: pad to the max shape so the copy reads a whole buffer (SDMA can't do offset copies)
@@ -270,6 +268,6 @@ def prepare_rangeify(sink:UOp) -> UOp:
   # prepare for rangeify
   tsink = graph_rewrite(forward_call_outputs(sink), multi_pm, name="multi_pm")
   tsink = graph_rewrite(tsink, pm_mops+pm_inline_calls+pm_disk_copy, name="inline calls")
-  if OPENPILOT_HACKS: tsink = graph_rewrite(tsink, pm_fold_moved_after, init_ctx=MapCtx, name="fold moved afters")
+  if OPENPILOT_HACKS: tsink = graph_rewrite(tsink, pm_fold_moved_after, init_ctx=dict, name="fold moved afters")
   tsink = graph_rewrite(tsink, pm_mops+earliest_rewrites, bottom_up=True, name="earliest rewrites")
   return tsink

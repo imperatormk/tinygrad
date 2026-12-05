@@ -372,6 +372,23 @@ class TestAssign(unittest.TestCase):
     a[1:] = a[:-1]
     self.assertEqual(a.tolist(), [1, 1, 2, 3, 4, 5])
 
+  def test_overlapping_shrink_assignment_contiguous(self):
+    a = Tensor([0, 1, 2, 3, 4, 5]).realize()
+    a[1:] += a[:-1].contiguous()
+    self.assertEqual(a.tolist(), [0, 1, 3, 5, 7, 9])
+
+  def test_overlapping_unfold_assignment(self):
+    v = Tensor([0, 1, 2]).realize().unfold(0, 2, 1)
+    with self.assertRaises(RuntimeError): v.assign(v + 1)
+
+  @needs_devices(2)
+  def test_copy_then_assign(self):
+    a = Tensor([0, 1, 2, 3, 4, 5]).realize()
+    old = a[:-1].to(f"{Device.DEFAULT}:1")
+    a.assign(a + 10)
+    Tensor.realize(a, old)
+    self.assertEqual(old.tolist(), [0, 1, 2, 3, 4])
+
   def test_nonoverlapping_shrink_assignment(self):
     # TODO: non-overlapping shrinks don't actually need contiguous, could be 1 kernel with smarter range analysis
     a = Tensor.arange(100).float().clone().realize()
