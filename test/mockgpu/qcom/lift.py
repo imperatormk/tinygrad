@@ -17,6 +17,7 @@ from test.mockgpu.qcom.emu import (Dispatch, Inst, Cat0, Cat1, Cat2, Cat3, Cat4,
 R = UOp.param(-1, U32, NREGS * MAX_LOCAL, name="r")
 H = UOp.param(-1, U16, NREGS * MAX_LOCAL, name="h")
 PCS = UOp.param(-1, I32, MAX_LOCAL, name="pcs")
+LCTX = UOp.param(-1, I32, 2, name="lctx") # lane count and the pc of the block running, read by every body instead of passed to every call
 VMEM = UOp.param(-1, U8, 1 << 46, name="vmem")
 CONSTS = UOp.param(-1, U32, NCONSTS, name="consts")
 LMEM = UOp.param(-1, U8, 1 << 16, name="lmem")
@@ -48,10 +49,9 @@ class _Lift:
     return p
   def num(self, path:Path, add:int, it:bool) -> int: return _resolve(self.i, path) + add + (self.k if it else 0)
   def lanes(self) -> None:
-    # the lane count and the block pc are variables too, so a body is shared by every block and local size
-    self.n = self.var(("$n",)).cast(I32)
+    self.n = LCTX.index(_ci(0)).load()
     self.lane = UOp.range(self.n, 0, dtype=dtypes.int)
-    self.act = PCS.index(self.lane).load().eq(self.var(("$bpc",)).cast(I32))
+    self.act = PCS.index(self.lane).load().eq(LCTX.index(_ci(1)).load())
   def ridx(self, slot:UOp) -> UOp: return slot * self.n + self.lane
   def ld(self, buf:UOp, idx:UOp) -> UOp: return buf.after(*self.stores).index(idx).load() if self.stores else buf.index(idx).load()
   def st(self, buf:UOp, idx:UOp, v:UOp, gate:UOp=TRUE) -> None:
@@ -383,6 +383,14 @@ def branch_call(last:Inst, kind:str, ctx:dict[str, int]) -> UOp:
     cached = branch_cache[key] = (emit_instruction(UOp.sink(UOp.group(*li.stores).end(li.lane)).replace(arg=KernelInfo(name))), li.dyn)
   return _bind(*cached, None, 0, ctx)
 
+@functools.cache
+def _set_bpc() -> tuple[UOp, UOp]:
+  v = UOp.variable("v0", 0, 0xFFFFFFFF, U32)
+  return emit_instruction(UOp.sink(LCTX.index(_ci(1)).store(v.cast(I32))).replace(arg=KernelInfo("qcom_set_bpc"))), v
+def set_bpc(pc:int) -> UOp:
+  call, v = _set_bpc()
+  return call.replace(src=(call.body, *(_c(pc) if b is v else b for b in call.src_without_body)))
+
 def wave_block(instructions:list[UOp]) -> UOp:
   """emit_block's basic block without its per-wave loop: the lanes gate themselves, so the wave wrapper would be one more function to compile."""
   bufs = dedup([b for call in instructions for b in call.src_without_body if b.op is Ops.PARAM or b.addrspace is AddrSpace.ALU])
@@ -437,7 +445,7 @@ def lift(d:Dispatch) -> UOp:
                     if any(b.addrspace is not AddrSpace.ALU for b in c.src_without_body)]
     kind = "ret" if isinstance(last, Cat0) and last.op == mesa.OPC_RET else "cond" if len(dsts) == 2 else "jump" if dsts else "end"
     instructions.append(branch_call(last, kind, ctx))
-    block_calls[block_pc] = instructions
+    block_calls[block_pc] = [set_bpc(block_pc), *instructions]
 
   gx, gy, _ = d.groups
   lx, ly, _ = d.local_size
@@ -467,7 +475,7 @@ def lift(d:Dispatch) -> UOp:
       else: run.extend(block_calls[pc])
     return flush(end)
   ret = emit_dispatch(regions, (wg,), initialized).end(wg).sink(VMEM, arg=KernelInfo(name="qcom_emu"))
-  state, nodes = (VMEM, VMEM16, VMEM32, CONSTS, LMEM, ERR, TEXM, IBOM, R, H, pvt, CALLS, PCS), set(ret.toposort())
+  state, nodes = (VMEM, VMEM16, VMEM32, CONSTS, LMEM, ERR, TEXM, IBOM, R, H, pvt, CALLS, PCS, LCTX), set(ret.toposort())
   return ret.substitute({b: UOp.param(j, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace)
                          for j, b in enumerate(b for b in state if b in nodes)})
 
@@ -505,7 +513,8 @@ def run(d:Dispatch):
                        len(d.textures), len(d.ibos)), d)
   err = array.array("i", [0, 0])
   arrs = {"consts": d.consts, "texm": _pack_images(d.textures), "ibom": _pack_images(d.ibos), "pcs": array.array("i", bytes(4 * n)),
-          "calls": array.array("i", bytes(4 * (MAX_CALLS + 1) * n)), "lmem": array.array("B", bytes(1 << 16)), "err": err,
+          "lctx": array.array("i", [n, 0]), "calls": array.array("i", bytes(4 * (MAX_CALLS + 1) * n)),
+          "lmem": array.array("B", bytes(1 << 16)), "err": err,
           "r": array.array("I", [REG_INIT]) * (n * NREGS), "h": array.array("H", [REG_INIT & 0xFFFF]) * (n * NREGS),
           "pvt": array.array("B", bytes(max(d.pvt_size, 1) * n))}
   fn(*[arrs[nm].buffer_info()[0] if nm in arrs else 0 for nm in names])
