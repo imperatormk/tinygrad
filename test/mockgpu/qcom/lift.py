@@ -388,7 +388,9 @@ def wave_block(instructions:list[UOp]) -> UOp:
   bufs = dedup([b for call in instructions for b in call.src_without_body if b.op is Ops.PARAM or b.addrspace is AddrSpace.ALU])
   params = {b: UOp.param(j, b.dtype, b.shape, addrspace=b.addrspace) for j, b in enumerate(bufs)}
   linear = [*params.values(), *(call.replace(src=(call.body, *(params[b] for b in call.src_without_body))) for call in instructions)]
-  return UOp(Ops.PROGRAM, src=(sink:=UOp.sink(*linear, arg=KernelInfo("emu_block")), UOp(Ops.LINEAR, src=(*linear, sink)))).call(*bufs)
+  # named by content: tinygrad numbers same-named bodies per program and the number is part of its compile cache key
+  name = f"emu_block_{UOp.sink(*linear).key.hex()[:12]}"
+  return UOp(Ops.PROGRAM, src=(sink:=UOp.sink(*linear, arg=KernelInfo(name)), UOp(Ops.LINEAR, src=(*linear, sink)))).call(*bufs)
 
 def _ends_block(i:Inst) -> bool:
   return (isinstance(i, Cat0) and (i.op in BRANCHES or i.op in (mesa.OPC_END, mesa.OPC_CALL, mesa.OPC_RET))) or \
@@ -425,7 +427,7 @@ def lift(d:Dispatch) -> UOp:
   pvt = UOp.param(-1, U8, max(d.pvt_size, 1) * MAX_LOCAL, name="pvt")
   active, axes = UOp.alloc((1,), dtypes.bool, addrspace=AddrSpace.REG), itertools.count(10)
 
-  block_calls:dict[int, UOp] = {}
+  block_calls:dict[int, list[UOp]] = {}
   for block_pc, pcs in blocks.items():
     last, dsts = prog[pcs[-1]], {kind: dst for dst, kind in paths[block_pc].items()}
     ctx = {"$n": n, "$bpc": block_pc, "$taken": dsts.get(COND_TAKEN, dsts.get(UNCOND, -1)), "$fall": dsts.get(COND_NOT_TAKEN, -1)}
@@ -434,7 +436,7 @@ def lift(d:Dispatch) -> UOp:
                     if any(b.addrspace is not AddrSpace.ALU for b in c.src_without_body)]
     kind = "ret" if isinstance(last, Cat0) and last.op == mesa.OPC_RET else "cond" if len(dsts) == 2 else "jump" if dsts else "end"
     instructions.append(branch_call(last, kind, ctx))
-    block_calls[block_pc] = wave_block(instructions)
+    block_calls[block_pc] = instructions
 
   gx, gy, _ = d.groups
   lx, ly, _ = d.local_size
@@ -445,17 +447,24 @@ def lift(d:Dispatch) -> UOp:
   initialized = PCS.after(*init, wg).index(t).store(d.entry).end(t)
 
   def emit_dispatch(regions:list[CFGRegion], scopes:tuple[UOp, ...], end:UOp) -> UOp:
+    # every call is masked by its block's pc, so consecutive blocks at one loop level share a function: a lane that one block's branch moves
+    # to a later block runs there in the same pass, the order the blocks run in anyway. A function costs a compile, its size barely does.
+    run:list[UOp] = []
+    def flush(end:UOp) -> UOp:
+      if not run: return end
+      call = wave_block(run.copy())
+      run.clear()
+      return call.replace(src=(call.body, *(b if b.addrspace is AddrSpace.ALU else b.after(end, *scopes) for b in call.src_without_body)))
     for pc, body in regions:
       if body:
+        end = flush(end)
         loop = UOp.loop(next(axes), end)
         end = emit_dispatch(body, scopes + (loop,), loop)
         # the loop repeats while any lane is back at its header
         check = emu_loop_active(PCS.after(end, *scopes, loop), active, _c(pc, dtypes.int), _c(n, dtypes.int))
         end = end.backedge(loop, active.after(check, *scopes, loop)[0].load())
-      else:
-        call = block_calls[pc]
-        end = call.replace(src=(call.body, *(b if b.addrspace is AddrSpace.ALU else b.after(end, *scopes) for b in call.src_without_body)))
-    return end
+      else: run.extend(block_calls[pc])
+    return flush(end)
   ret = emit_dispatch(regions, (wg,), initialized).end(wg).sink(VMEM, arg=KernelInfo(name="qcom_emu"))
   ret = graph_rewrite(ret, pm_post_lift, name="post lift", walk=True, init_ctx=itertools.count)
   state, nodes = (VMEM, VMEM16, VMEM32, CONSTS, LMEM, ERR, TEXM, IBOM, R, H, pvt, CALLS, PCS), set(ret.toposort())
