@@ -1,12 +1,13 @@
 """slopkernels: optional AMD RDNA3/RDNA4/CDNA templated UIR kernels (always round-tripped through tinygrad/llm/kernels/)."""
 from __future__ import annotations
 
-import functools, os, pathlib, threading
+import functools, hashlib, pathlib, uuid
 from collections.abc import Callable
 from dataclasses import replace
 
 from tinygrad import Context, UOp, dtypes
 from tinygrad.dtype import AddrSpace, DType
+from tinygrad.helpers import diskcache_get, diskcache_put, source_key
 from tinygrad.uop.ops import AxisType, Ops, ParamArg, PatternMatcher, UPat, graph_rewrite
 from tinygrad.uop.symbolic import symbolic
 from tinygrad.uop.uir import parse_uir, render_uir
@@ -29,7 +30,8 @@ _UIR_PM = PatternMatcher([
 ]) + PatternMatcher([(p, f) for p, f in symbolic.patterns if not (p.op is not None and Ops.AFTER in p.op)
                      and getattr(f, "__name__", "") != "fold_where_closure"])
 
-UIR_DIR = pathlib.Path(__file__).resolve().parent.parent / "tinygrad" / "llm" / "kernels"
+UIR_DIR = (_src:=pathlib.Path(__file__).resolve()).parents[1] / "tinygrad/llm/kernels"
+_UIR_KEY = source_key(), tuple(hashlib.sha256(p.read_bytes()).digest() for p in (_src, *sorted(_src.parent.glob("src/**/*.py"))))
 _DTYPES: dict[str, DType] = {v.name: v for v in vars(type(dtypes)).values() if isinstance(v, DType)}
 
 def _p(slot:int, shape:tuple[int|UOp, ...], dt:str|DType) -> UOp: return UOp.param(slot, dt if isinstance(dt, DType) else _DTYPES[dt], shape)
@@ -38,13 +40,13 @@ def _v(slot:int, name:str) -> UOp:
 def _t(name:str, lo:int|float=1, hi:int|float=1 << 20, dt:DType=dtypes.weakint) -> UOp: return UOp.template(name, (lo, hi), dtype=dt)
 
 def _b_gemv(wdt:str, xdt:str) -> UOp:
-  tok, ib, outf, vc = _t("tokens"), _t("in_blks"), _t("out_features"), _t("val_chunk", 1, 4)
+  tok, ib, outf, vc, dpp = _t("tokens"), _t("in_blks"), _t("out_features"), _t("val_chunk", 1, 4), _t("arch", 9, 12) >= 11
   inf = ib * (32 * vc)
   args = (_p(0, (tok, outf), "f32"), _p(1, (outf, inf), wdt), _p(2, (tok, inf), xdt))
-  k_base = _amd._amd_f16_gemv_kernel(*args, in_blks=ib, out_features=outf, tokens=tok, val_chunk=vc)
-  k_split = _amd._amd_f16_gemv_kernel(*args, in_blks=ib, out_features=outf, tokens=tok, val_chunk=vc, split_k=True)
+  k_base = _amd._amd_f16_gemv_kernel(*args, in_blks=ib, out_features=outf, tokens=tok, val_chunk=vc, dpp=dpp)
+  k_split = _amd._amd_f16_gemv_kernel(*args, in_blks=ib, out_features=outf, tokens=tok, val_chunk=vc, dpp=dpp, split_k=True)
   if wdt == "bf16":
-    k_split8 = _amd._amd_f16_gemv_kernel(*args, in_blks=ib, out_features=outf, tokens=tok, val_chunk=vc, split_k=True, vc_fixed=8)
+    k_split8 = _amd._amd_f16_gemv_kernel(*args, in_blks=ib, out_features=outf, tokens=tok, val_chunk=vc, dpp=dpp, split_k=True, vc_fixed=8)
     k_split = UOp(Ops.WHERE, src=((inf % 256).eq(0), k_split8, k_split))
   vc_eff = UOp.const(4, dtypes.weakint) if wdt == "f16" else ((inf % 256).eq(0).where(8, vc) if wdt == "bf16" else vc)
   n_k_gen = inf // (32 * vc_eff)
@@ -53,8 +55,8 @@ def _b_gemv(wdt:str, xdt:str) -> UOp:
     ((tok.eq(1) & (outf >= 1024)) | ((tok >= 9) & (tok <= 12) & (outf >= 4096) & (outf % 4).eq(0))) & (n_k_gen >= 4)))
   k_gen = UOp(Ops.WHERE, src=(split_ok, k_split, k_base))
   if wdt != "f16": return k_gen
-  k_1t = _amd._amd_f16_gemv_kernel(*args, in_blks=ib, out_features=outf, tokens=tok, val_chunk=vc, fdot2_1t=True)
-  k_lds = _amd._amd_f16_gemv_kernel(*args, in_blks=ib, out_features=outf, tokens=tok, val_chunk=vc, lds_mt=True, ku_l=4)
+  k_1t = _amd._amd_f16_gemv_kernel(*args, in_blks=ib, out_features=outf, tokens=tok, val_chunk=vc, dpp=dpp, fdot2_1t=True)
+  k_lds = _amd._amd_f16_gemv_kernel(*args, in_blks=ib, out_features=outf, tokens=tok, val_chunk=vc, dpp=dpp, lds_mt=True, ku_l=4)
   use_1t = tok.eq(1) & (inf >= 512) & (inf % 256).eq(0) & ((outf <= 3072) & (inf >= 8192)).logical_not()
   use_lds = (tok > 1) & (tok <= 8) & (inf % 1024).eq(0) & (outf >= 1024) & (outf % 8).eq(0)
   return UOp(Ops.WHERE, src=(use_1t, k_1t, UOp(Ops.WHERE, src=(use_lds, k_lds, k_gen))))
@@ -109,7 +111,7 @@ def _b_qgemv() -> UOp:
   kt_m, kt_m64 = (inf // 128).maximum(1), (inf // 64).maximum(1)
   is_otf = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf.OTF_FP8_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
   is_r3_moe = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf._R3_MOE_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
-  k_align = qt.eq(_gguf.MXFP4).where(64, qt.eq(_gguf.Q8_0).where(128, 256))
+  k_align = qt.eq(_gguf.MXFP4).where(64, (qt.eq(_gguf.Q8_0) | qt.eq(_gguf.NVFP4)).where(128, 256))
   cond_moe_base = (is_moe & nd.eq(1) & (arch.eq(12) | (tok >= ne)) & ((tok // xs) >= 16) & (ne >= 1) & (ne <= 512) &
                    (outf >= 64) & (outf % 64).eq(0) & (inf >= 256) & (inf % k_align).eq(0) & ((outf * inf) >= 65536))
   cond_moe_sdot = cond_moe_base & ((arch.eq(11) & ((tok <= ne_safe * 4) | is_r3_moe.logical_not())) | (arch.eq(12) & is_otf.logical_not()))
@@ -255,11 +257,13 @@ def _b_gemm(kg:int, ln:int) -> UOp:
 
 def _b_flash_decode(rel:bool=False) -> UOp:
   B, H_KV, G, db, C, nb = _t("B", 1, 64), _t("H_KV", 1, 256), _t("G", 1, 8), _t("d_blks", 1, 8), _t("C", 1, 64), _t("n_blks", 1, 65536)
-  voff, H, D, vkl = _t("valid_kv_offset", 0), H_KV * G, db * 64, _v(3 + 2 * rel, "valid_kv_len")
-  W, E = (_t("window", 0), _t("extent", 1, 65536)) if rel else (None, 1)
+  voff, H, D, vkl, dpp = _t("valid_kv_offset", 0), H_KV * G, db * 64, _v(3 + 2 * rel, "valid_kv_len"), _t("arch", 9, 12) >= 11
+  W, E, T, causal, ring = _t("window", 0), _t("extent", 1, 65536) if rel else 1, _t("T", 1, 256), 1 if rel else _t("causal", 0, 1), _t("ring", 0, 1)
   bhkv = B * H_KV
   c_eff = (bhkv <= 4).where(((nb >= 128) & (db <= 2)).where(16, C),
                             (bhkv <= 8).where((nb >= 256).where(24, (nb >= 64).where(12, C)), C))
+  c_eff = T.eq(1).where(c_eff, C)
+  TC = T * c_eff
   b1 = G * (D * 2 + 8)
   b1_d = ((db >= 4) & (G % 2).eq(0)).where(b1 // 2, b1)
   b1_s = ((db.eq(2) & (G % 4).eq(0) & c_eff.eq(12)).where(b1 // 4, ((db >= 2) & (db <= 4) & (G % 2).eq(0)).where(b1 // 2, b1)))
@@ -274,26 +278,26 @@ def _b_flash_decode(rel:bool=False) -> UOp:
     4, ((G % 2).eq(0) & (waves_s >= 2) & (db.eq(2) | (db >= 4))).where(2, 1))
   lpt = db.eq(1).where(8, db.eq(2).where(G.eq(1).where(8, 16), 32))
   k_direct = _amd._amd_flash_attention_decode_partial(
-    _p(0, (B, H, 1, D), "f32"), None, _p(1, (B, H, 1, D), "f16"), _p(2, (2, B, H_KV, nb * 64, D), "f16"),
-    valid_kv_len=vkl + voff, d_blks=db, group=G, waves=waves_d, g_split=gs_d, lanes_per_tok=lpt)
+    _p(0, (B, H, T, D), "f32"), None, _p(1, (B, H, T, D), "f16"), _p(2, (2, B, H_KV, nb * 64, D), "f16"),
+    valid_kv_len=vkl + voff, d_blks=db, group=G, waves=waves_d, g_split=gs_d, lanes_per_tok=lpt, window=W, causal=causal, dpp=dpp, ring=ring)
   k_part = _amd._amd_flash_attention_decode_partial(
-    _p(0, (B, H, c_eff, D), "f16"), _p(1, (B, H, c_eff, 2), "f32"), _p(2, (B, H, 1, D), "f16"), _p(3, (2, B, H_KV, nb * 64, D), "f16"),
+    _p(0, (B, H, TC, D), "f16"), _p(1, (B, H, TC, 2), "f32"), _p(2, (B, H, T, D), "f16"), _p(3, (2, B, H_KV, nb * 64, D), "f16"),
     valid_kv_len=_v(4 + rel, "valid_kv_len") + voff, d_blks=db, group=G, waves=waves_s, g_split=gs_s, lanes_per_tok=lpt, c_cap=c_eff,
-    rel=_p(4, (B, H, 1, E), "f32") if rel else None, window=W)
-  k_comb4 = _amd._amd_flash_decode_combine(_p(0, (B, H, 1, D), "f32"), _p(1, (B, H, c_eff, D), "f16"), _p(2, (B, H, c_eff, 2), "f32"),
+    rel=_p(4, (B, H, T, E), "f32") if rel else None, window=W, causal=causal, dpp=dpp, ring=ring)
+  k_comb4 = _amd._amd_flash_decode_combine(_p(0, (B, H, T, D), "f32"), _p(1, (B, H, TC, D), "f16"), _p(2, (B, H, TC, 2), "f32"),
                                            valid_kv_len=_v(3 + rel, "valid_kv_len") + voff, c_cap=c_eff, epl=4,
-                                           sink=_p(3, (B, H, 1), "f32") if rel else None)
-  k_comb2 = _amd._amd_flash_decode_combine(_p(0, (B, H, 1, D), "f32"), _p(1, (B, H, c_eff, D), "f16"), _p(2, (B, H, c_eff, 2), "f32"),
+                                           sink=_p(3, (B, H, T), "f32") if rel else None, causal=causal, dpp=dpp)
+  k_comb2 = _amd._amd_flash_decode_combine(_p(0, (B, H, T, D), "f32"), _p(1, (B, H, TC, D), "f16"), _p(2, (B, H, TC, 2), "f32"),
                                            valid_kv_len=_v(3 + rel, "valid_kv_len") + voff, c_cap=c_eff, epl=2,
-                                           sink=_p(3, (B, H, 1), "f32") if rel else None)
-  partial, stats = UOp.alloc((B, H, c_eff, D), dtypes.half, slot=0), UOp.alloc((B, H, c_eff, 2), dtypes.float32, slot=1)
-  rel_args, sink_args = ((_p(3, (B, H, 1, E), "f32"),), (_p(4, (B, H, 1), "f32"),)) if rel else ((), ())
-  cp = k_part.call(partial, stats, _p(1, (B, H, 1, D), "f16"), _p(2, (2, B, H_KV, nb * 64, D), "f16"), *rel_args, vkl)
+                                           sink=_p(3, (B, H, T), "f32") if rel else None, causal=causal, dpp=dpp)
+  partial, stats = UOp.alloc((B, H, TC, D), dtypes.half, slot=0), UOp.alloc((B, H, TC, 2), dtypes.float32, slot=1)
+  rel_args, sink_args = ((_p(3, (B, H, T, E), "f32"),), (_p(4, (B, H, T), "f32"),)) if rel else ((), ())
+  cp = k_part.call(partial, stats, _p(1, (B, H, T, D), "f16"), _p(2, (2, B, H_KV, nb * 64, D), "f16"), *rel_args, vkl)
   k_split = UOp(Ops.WHERE, src=((db % 2).eq(0),
-                                UOp.sink(k_comb4.call(_p(0, (B, H, 1, D), "f32"), partial.after(cp), stats.after(cp), *sink_args, vkl)),
-                                UOp.sink(k_comb2.call(_p(0, (B, H, 1, D), "f32"), partial.after(cp), stats.after(cp), *sink_args, vkl))))
+                                UOp.sink(k_comb4.call(_p(0, (B, H, T, D), "f32"), partial.after(cp), stats.after(cp), *sink_args, vkl)),
+                                UOp.sink(k_comb2.call(_p(0, (B, H, T, D), "f32"), partial.after(cp), stats.after(cp), *sink_args, vkl))))
   if rel: return k_split
-  return UOp(Ops.WHERE, src=(((bhkv >= 32) & G.eq(1)) | C.eq(1), k_direct, k_split))
+  return UOp(Ops.WHERE, src=((T.eq(1) & (bhkv >= 32) & G.eq(1)) | C.eq(1), k_direct, k_split))
 
 def _b_fa(rdna4:bool) -> UOp:
   B, H, H_KV, db, nb, voff = _t("B", 1, 64), _t("H", 1, 256), _t("H_KV", 1, 256), _t("d_blks", 1, 8), _t("n_blks", 1, 65536), _t("valid_kv_offset", 0)
@@ -306,11 +310,11 @@ def _b_fa(rdna4:bool) -> UOp:
   return UOp(Ops.WHERE, src=(mb.eq(1) & (db <= 2) & (nb >= 4), k_sm, k_gen))
 
 def _b_hc() -> UOp:
-  tok, feats, iters = _t("tokens"), _t("features", 32), _t("iters", 1, 64)
+  tok, feats, iters, dpp = _t("tokens"), _t("features", 32), _t("iters", 1, 64), _t("arch", 9, 12) >= 11
   eps, neps = _t("eps", 0.0, 1.0, dtypes.float32), _t("norm_eps", 0.0, 1.0, dtypes.float32)
   args = (_p(0, (tok, 24), "f32"), _p(1, (tok, 24), "f32"), _p(2, (tok, feats), "f32"), _p(3, (24,), "f32"), _p(4, (3,), "f32"))
   waves = (tok <= 32).where((feats >= 1024).where(8, 4), (tok <= 128).where(2, 1))
-  return _amd._hc_coeffs_kernel(*args, 4, iters, eps, neps, waves=waves, ku=4, stream=True)
+  return _amd._hc_coeffs_kernel(*args, 4, iters, eps, neps, waves=waves, ku=4, stream=True, dpp=dpp)
 
 def _b_gd() -> UOp:
   tok, ba, hd, vt, kb, ak, arch = (_t("tokens"), _t("batch", 1, 64), _t("heads", 1, 256), _t("v_tiles", 1, 1024),
@@ -321,6 +325,34 @@ def _b_gd() -> UOp:
           _p(6, (ba, hd, vt * 4, K), "f32"))
   return _amd._gated_delta_prefill_kernel(*args, k_blks=kb, alpha_k=ak, start_pos=sp, arch=arch)
 
+def _b_attn_res() -> UOp:
+  tok, ns, nq, f = _t("tokens"), _t("n_streams", 1, 16), _t("n_queries", 1, 16), _t("features", 4)
+  return _amd._attn_res_mix_kernel(_p(0, (tok, nq, f), "f32"), _p(1, (tok, ns, f), "f32"), _p(2, (nq, f), "f32"), ns, nq, f,
+                                   _t("normed", 0, 1), _t("round_w", 0, 1), _t("norm_eps", 0.0, 1.0, dtypes.float32), dpp=_t("arch", 9, 12) >= 11)
+
+def _b_argmax() -> UOp:
+  ba, vo, C = _t("batch", 1, 64), _t("vocab", 1), 128
+  po, px = _p(0, (ba, 1), "i32"), _p(1, (ba, vo), "f32")
+  pv, pi = UOp.alloc((ba, C), dtypes.float32, slot=0), UOp.alloc((ba, C), dtypes.int32, slot=1)
+  kp = _amd._argmax_kernel(_p(0, (ba, C), "i32"), _p(1, (ba, C), "f32"), _p(2, (ba, vo), "f32"), None, vo, C, 8)
+  kc = _amd._argmax_kernel(po, None, _p(1, (ba, C), "f32"), _p(2, (ba, C), "i32"), UOp.const(C, dtypes.weakint), 1, C // 32)
+  return UOp.sink(kc.call(po, pv.after(cp := kp.call(pi, pv, px)), pi.after(cp)))
+
+def _b_loop_ctrl() -> UOp:
+  tok, D, R, rw, dpp = _t("tokens"), _t("features", 4), _t("rank", 4), _t("round_w", 0, 1), _t("arch", 9, 12) >= 11
+  hs, ho, ms, mo = _t("h_stride"), _t("h_off", 0), _t("m_stride"), _t("m_off", 0)
+  p_out, p_h, p_m, p_wd, p_wf, p_wg = (_p(0, (tok, D), "f32"), _p(1, (tok, hs, D), "f32"), _p(2, (tok, ms, D), "f32"),
+                                       _p(3, (R, 2 * D), "f32"), _p(4, (D, R), "f32"), _p(5, (D, R), "f32"))
+  z = UOp.alloc((tok, R), dtypes.float32, slot=0)
+  kw = dict(tok=tok, D=D, R=R, h_off=ho, m_off=mo, t_blk=(tok >= 8).where(8, (tok >= 4).where(4, (tok >= 2).where(2, 1))), round_w=rw, dpp=dpp)
+  kd = _amd._loop_ctrl_down_kernel(_p(0, (tok, R), "f32"), p_h, p_m, p_wd, **kw)
+  ku = _amd._loop_ctrl_update_kernel(p_out, p_h, p_m, _p(3, (tok, R), "f32"), p_wf, p_wg, **kw)
+  return UOp.sink(ku.call(p_out, p_h, p_m, z.after(kd.call(z, p_h, p_m, p_wd)), p_wf, p_wg))
+
+def _b_indexer_topk() -> UOp:
+  rows, N, k, dpp = _t("rows", 1, 65536), _t("N", 1, 1 << 20), _t("k", 1, 4096), _t("arch", 9, 12) >= 11
+  return _amd._indexer_topk_kernel(_p(0, (rows, k), "i32"), _p(1, (rows, N), "f32"), _v(2, "n_cols"), k_out=k, dpp=dpp)
+
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -329,31 +361,36 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "rdna4_flash_attn": functools.partial(_b_fa, True), "rdna3_flash_attn": functools.partial(_b_fa, False),
   "amd_hc_coeffs": _b_hc,
   "amd_gated_delta": _b_gd,
+  "amd_attn_res_mix": _b_attn_res,
+  "amd_argmax": _b_argmax,
+  "amd_loop_ctrl": _b_loop_ctrl,
+  "amd_indexer_topk": _b_indexer_topk,
 }
 
-def _emit(name:str, fn:Callable[[], UOp]) -> tuple[pathlib.Path, str]:
-  UIR_DIR.mkdir(parents=True, exist_ok=True)
-  with Context(TRACK_MATCH_STATS=0, SPEC=0):
-    u = graph_rewrite(fn(), _UIR_PM, enter_calls=True)
-    if allocs := [x for x in u.toposort(enter_calls=True) if x.op is Ops.ALLOC]:
-      u = u.substitute({b: b.replace(arg=replace(b.arg, slot=-1 - i)) for i, b in enumerate(allocs)}, enter_calls=True)
-      u = u.substitute({b.replace(arg=replace(b.arg, slot=-1 - i)): b.replace(arg=replace(b.arg, slot=i))
-                        for i, b in enumerate(allocs)}, enter_calls=True)
-    uir = render_uir(u, color=False)
+def _emit(name:str) -> str:
   dst = UIR_DIR / f"{name}.uir"
-  tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-  tmp.write_bytes((uir + "\n").encode("utf-8"))
-  os.replace(tmp, dst)
-  return dst, uir
+  if (cached:=diskcache_get("slop_uir", str(dst))) is None or cached[0] != _UIR_KEY:
+    with Context(TRACK_MATCH_STATS=0, SPEC=0):
+      u = graph_rewrite(_BUILDERS[name](), _UIR_PM, enter_calls=True)
+      if allocs := [x for x in u.toposort(enter_calls=True) if x.op is Ops.ALLOC]:
+        u = u.substitute({b: b.replace(arg=replace(b.arg, slot=-1 - i)) for i, b in enumerate(allocs)}, enter_calls=True)
+        u = u.substitute({b.replace(arg=replace(b.arg, slot=-1 - i)): b.replace(arg=replace(b.arg, slot=i))
+                          for i, b in enumerate(allocs)}, enter_calls=True)
+      cached = diskcache_put("slop_uir", str(dst), (_UIR_KEY, (render_uir(u, color=False) + "\n").encode()))
+  if not dst.is_file() or (data:=dst.read_bytes()) != cached[1]:
+    UIR_DIR.mkdir(parents=True, exist_ok=True)
+    (tmp:=dst.with_suffix(f".{uuid.uuid4().hex}.tmp")).write_bytes(cached[1])
+    data = tmp.replace(dst).read_bytes()
+  return data.decode().removesuffix("\n")
 
 def generate_all() -> dict[str, str]:
-  """Generate all static templated `.uir` files fresh on disk in `tinygrad/llm/kernels/`."""
-  return {name: _emit(name, fn)[1] for name, fn in sorted(_BUILDERS.items())}
+  """Ensure all static templated `.uir` files are up to date in `tinygrad/llm/kernels/`."""
+  return {name: _emit(name) for name in sorted(_BUILDERS)}
 
 @functools.cache
 def get(name:str) -> UOp|None:
-  """Generate `tinygrad/llm/kernels/<name>.uir` fresh on disk and return the parsed templated UOp."""
-  if (fn := _BUILDERS.get(name)) is None: return None
-  with Context(SPEC=0): return parse_uir(_emit(name, fn)[0].read_text(encoding="utf-8"))
+  """Load a templated UOp, regenerating its UIR when the sources change."""
+  if name not in _BUILDERS: return None
+  with Context(SPEC=0): return parse_uir(_emit(name))
 
 __all__ = ["generate_all", "get"]

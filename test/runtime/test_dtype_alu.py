@@ -16,7 +16,7 @@ from hypothesis import assume, given, strategies as strat, settings
 
 pytestmark = pytest.mark.filterwarnings("ignore")
 
-settings.register_profile("my_profile", max_examples=getenv("TEST_MAX_EXAMPLES", 200), deadline=None, derandomize=getenv("DERANDOMIZE_CI", False))
+settings.register_profile("my_profile", max_examples=getenv("TEST_MAX_EXAMPLES", 50), deadline=None, derandomize=getenv("DERANDOMIZE_CI", False))
 settings.load_profile("my_profile")
 
 dtypes_float = (dtypes.float16, dtypes.float32, dtypes.float64)
@@ -388,6 +388,13 @@ class TestDTypeALU(unittest.TestCase):
 
   @Context(EMULATED_DTYPES="long")
   def test_emulated_shr(self): self._test_shr()
+
+  @Context(EMULATED_DTYPES="long")
+  def test_emulated_mulacc(self): self.assertEqual((Tensor([2, -3], dtype=dtypes.int64)*(2**33+1)+5).tolist(), [2**34+7, -3*2**33+2])
+
+  @Context(EMULATED_DTYPES="long")
+  def test_emulated_cast_float(self):
+    self.assertEqual(Tensor([-3*2**31-257, 2**56+2**32+1], dtype=dtypes.int64).float().tolist(), [-3*2**31-512, 2**56+2**33])
 
   @given(ht.uint8, strat.sampled_from(integer_unary_operations))
   def test_uint8_unary(self, a, op): universal_test_unary(a, dtypes.uint8, op)

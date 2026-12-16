@@ -52,6 +52,8 @@ class TinyELF:
 # an access takes its dtype from the buffer it indexes, so accessing at another dtype restates the storage on the buffer that owns it
 def with_storage(x:UOp, dt:DType) -> UOp:
   if x.op in GroupOp.Defines: return x.replace(arg=replace(x.arg, dtype=dt))
+  # a pointer BITCAST is a view that owns its dtype, so the storage is restated on the view and keeps the size and offset below
+  if x.op is Ops.BITCAST: return x.replace(arg=dt)
   return x.replace(src=(with_storage(x.src[0], dt),)+x.src[1:])
 
 @dataclass(frozen=True)
@@ -115,7 +117,7 @@ class Renderer:
   global_prod_max: tuple[int, ...]|None = None
   shared_max: int = 32768
   tensor_cores: list[TensorCore] = []
-  extra_matcher: PatternMatcher|None = None
+  extra_matcher: PatternMatcher = PatternMatcher([])
   packed_args: bool = False
   code_for_op: dict[Ops, Callable] = {}
 
