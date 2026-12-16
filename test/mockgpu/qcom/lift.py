@@ -6,8 +6,8 @@ from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import Context, DEV, dedup, diskcache_get, diskcache_put, getenv, unwrap
 from tinygrad.renderer import TinyELF
 from tinygrad.runtime.autogen import mesa
-from tinygrad.uop.ops import UOp, Ops, KernelInfo, graph_rewrite
-from test.mockgpu.lifter import CFGRegion, emit_instruction, cfg_regions, emu_loop_active, pm_post_lift
+from tinygrad.uop.ops import UOp, Ops, KernelInfo
+from test.mockgpu.lifter import CFGRegion, emit_instruction, cfg_regions, emu_loop_active
 from test.mockgpu.qcom.emu import (Dispatch, Inst, Cat0, Cat1, Cat2, Cat3, Cat4, Cat5, Cat7, Load, Store, Ibo, decode_inst, NREGS, A0, P0,
   NCONSTS, MAX_LOCAL, MAX_IMGS, IMG_META, MAX_CALLS, INVALID_REG, HALF_TYPES, _pack_images, FMAD_OPS, FMISC_IDX, INT_IDX, SFU_IDX, CMPS, CMPV,
   BITWISE, SIGNED_IOPS, ERRS, REG_INIT, I32, U32, U16, U8, U64, I64, F32, F64, F16, I8, I16, TRUE, RTZ, _c, _ci, _not, _cb, _all1, _fu, _ftz_u, _ftz,
@@ -425,7 +425,8 @@ def lift(d:Dispatch) -> UOp:
 
   n = math.prod(d.local_size)
   pvt = UOp.param(-1, U8, max(d.pvt_size, 1) * MAX_LOCAL, name="pvt")
-  active, axes = UOp.alloc((1,), dtypes.bool, addrspace=AddrSpace.REG), itertools.count(10)
+  # its own slot, so the lifter's post pass (which numbers allocs and drops NATIVE, neither of which the bodies have) isn't needed
+  active, axes = UOp.alloc((1,), dtypes.bool, 0, AddrSpace.REG), itertools.count(10)
 
   block_calls:dict[int, list[UOp]] = {}
   for block_pc, pcs in blocks.items():
@@ -466,7 +467,6 @@ def lift(d:Dispatch) -> UOp:
       else: run.extend(block_calls[pc])
     return flush(end)
   ret = emit_dispatch(regions, (wg,), initialized).end(wg).sink(VMEM, arg=KernelInfo(name="qcom_emu"))
-  ret = graph_rewrite(ret, pm_post_lift, name="post lift", walk=True, init_ctx=itertools.count)
   state, nodes = (VMEM, VMEM16, VMEM32, CONSTS, LMEM, ERR, TEXM, IBOM, R, H, pvt, CALLS, PCS), set(ret.toposort())
   return ret.substitute({b: UOp.param(j, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace)
                          for j, b in enumerate(b for b in state if b in nodes)})
