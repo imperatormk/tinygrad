@@ -2,7 +2,7 @@ import array, time
 from tinygrad.helpers import to_mv, getenv
 from tinygrad.runtime.autogen import mesa
 from test.mockgpu.qcom import emu, lift
-RUN = lift.run if getenv("QCOM_LIFT") else emu.run
+RUN = lift.run if getenv("QCOM_LIFT", 1) else emu.run
 
 def field(val:int, name:str) -> int: return (val & getattr(mesa, f"{name}__MASK")) >> getattr(mesa, f"{name}__SHIFT")
 def u64(lo:int, hi:int) -> int: return lo | (hi << 32)
