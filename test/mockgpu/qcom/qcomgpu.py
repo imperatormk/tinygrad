@@ -1,7 +1,8 @@
 import array, time
-from tinygrad.helpers import to_mv
+from tinygrad.helpers import to_mv, getenv
 from tinygrad.runtime.autogen import mesa
-from test.mockgpu.qcom import emu
+from test.mockgpu.qcom import emu, lift
+RUN = lift.run if getenv("QCOM_LIFT") else emu.run
 
 def field(val:int, name:str) -> int: return (val & getattr(mesa, f"{name}__MASK")) >> getattr(mesa, f"{name}__SHIFT")
 def u64(lo:int, hi:int) -> int: return lo | (hi << 32)
@@ -81,7 +82,7 @@ class QCOMGPU:
     ntex, nuav = (field(self.regs[mesa.REG_A6XX_SP_CS_CONFIG], f"A6XX_SP_CS_CONFIG_{f}") for f in ("NTEX", "NUAV"))
     textures = self._images(self._reg64(mesa.REG_A6XX_SP_CS_TEXMEMOBJ_BASE), ntex, tex=True) if ntex else []
     ibos = self._images(self._reg64(mesa.REG_A6XX_SP_CS_UAV_BASE), nuav, tex=False) if nuav else []
-    emu.run(emu.Dispatch(self.shader, self.consts, local, tuple(groups), field(cfg, "A6XX_SP_CS_CONST_CONFIG_0_LOCALIDREGID"),
+    RUN(emu.Dispatch(self.shader, self.consts, local, tuple(groups), field(cfg, "A6XX_SP_CS_CONST_CONFIG_0_LOCALIDREGID"),
                          field(cfg, "A6XX_SP_CS_CONST_CONFIG_0_WGIDCONSTID"), lmem_size, pvt_size,
                          textures, ibos, demote, self.regs[mesa.REG_A6XX_SP_CS_PROGRAM_COUNTER_OFFSET],
                          bool(self.regs[mesa.REG_A6XX_SP_CS_CNTL_0] & mesa.A6XX_SP_CS_CNTL_0_MERGEDREGS)))

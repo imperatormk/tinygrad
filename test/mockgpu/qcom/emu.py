@@ -32,7 +32,7 @@ def multisrc(x:int, half:bool, r:int) -> Src:
   if getbits(x, 11, 12) == 0b10: return Src("c", getbits(x, 0, 10), half, absneg, bool(r))
   if getbits(x, 11, 13) == 0b100: return Src("i", sext(getbits(x, 0, 10), 11), half, absneg)
   if getbits(x, 11, 13) == 0b101:
-    f, u = "eH" if getbits(x, 10, 10) else "fI"
+    f, u = ("e", "H") if getbits(x, 10, 10) else ("f", "I")
     return Src("i", struct.unpack("<" + u, struct.pack("<" + f, FLOAT_IMMS[getbits(x, 0, 9)]))[0], half, absneg)
   raise NotImplementedError(f"multisrc encoding {x:#x}")
 
@@ -735,7 +735,7 @@ def _build_vm(merged:bool) -> TinyELF:
               st_go.after(cf_done).index(0).store(any_left.cast(U8))).end(g_cf))
   wg_done = step.backedge(loop, st_go.after(step).index(0).load().ne(_c(0, U8)) & err.after(step).index(0).load().eq(_ci(0))).end(wg)
 
-  with Context(NOOPT=1, CHECK_OOB=0, TUPLE_ORDER=0, EMULATED_DTYPES="", TRANSCENDENTAL=1, CAPTURE_PROCESS_REPLAY=0):
+  with Context(NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES="", TRANSCENDENTAL=1, CAPTURE_PROCESS_REPLAY=0):
     prg = to_program(UOp.sink(wg_done, arg=KernelInfo(name="qcom_a630_vm")), Device["CPU"].renderer)
   # not TinyELF.from_program: its profile key hashes the whole VM graph, which recurses past hypothesis' limit and takes longer than the build
   sig = tuple((p.arg.name, p.arg.addrspace, p.dtype, p._shape) for p in prg.kernel_params)
